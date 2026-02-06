@@ -1,0 +1,168 @@
+# app.R
+library(shiny)
+library(glmnet)
+library(pROC)
+library(caret)
+library(dplyr)
+library(readxl)
+library(ggplot2)
+library(shinythemes)
+library(shinydashboard) # Required for valueBox, which provides the bold numeric display
+
+# Set the working directory as requested
+setwd('C:/Users/mishrad/Desktop/Deny_files/Deny/Tobit_model(predicting_recession)')
+
+# --- 1. GLOBAL: Training & Selection (Runs once) ---
+recession_data <- read_excel('predicting_prob_recession_using_tobit__model.xlsx', sheet = 2)
+predictor_cols <- c("lag1_CPI", "diff_CPI", "Fred_Fund_rate", "lag1_Fed_Rate", 
+                    "diff_Fed_Rate", "UNRATE", "lag1_UN", "diff_UN", "log_UN", 
+                    "yield_curve", "lag1_yield", "diff_yield") 
+
+if (!all(predictor_cols %in% names(recession_data)) || !("Dummy_Reccesion" %in% names(recession_data))) {
+  stop("Missing required columns in Excel file. Check variable names.")
+}
+
+recession_data$Dummy_Reccesion_Factor <- as.factor(recession_data$Dummy_Reccesion)
+y_numeric <- as.numeric(as.character(recession_data$Dummy_Reccesion))
+X <- as.matrix(recession_data[, predictor_cols])
+set.seed(123)
+train_idx <- createDataPartition(y_numeric, p = 0.8, list = FALSE)
+train_df <- recession_data[train_idx, ]
+test_df <- recession_data[-train_idx, ]
+y_test_numeric <- y_numeric[-train_idx]
+classic_model <- glm(Dummy_Reccesion_Factor ~ lag1_CPI + diff_CPI + Fred_Fund_rate + lag1_Fed_Rate + UNRATE + lag1_UN + log_UN + yield_curve + lag1_yield, data = train_df, family = binomial)
+cv_l <- cv.glmnet(X[train_idx,], y_numeric[train_idx], family="binomial", alpha=1)
+lasso_model <- glmnet(X[train_idx,], y_numeric[train_idx], family="binomial", alpha=1, lambda=cv_l$lambda.min)
+cv_e <- cv.glmnet(X[train_idx,], y_numeric[train_idx], family="binomial", alpha=0.5)
+elastic_model <- glmnet(X[train_idx,], y_numeric[train_idx], family="binomial", alpha=0.5, lambda=cv_e$lambda.min)
+auc_c <- round(auc(roc(y_test_numeric, predict(classic_model, newdata=test_df, type="response"))), 4)
+auc_l <- round(auc(roc(y_test_numeric, as.numeric(predict(lasso_model, newx=as.matrix(test_df[,predictor_cols]), type="response")))), 4)
+auc_e <- round(auc(roc(y_test_numeric, as.numeric(predict(elastic_model, newx=as.matrix(test_df[,predictor_cols]), type="response")))), 4)
+results <- data.frame(Method = c("Classic Logit", "LASSO", "Elastic Net"), AUC = c(auc_c, auc_l, auc_e))
+best_method_name <- results$Method[which.max(results$AUC)]
+best_model_obj <- switch(best_method_name, "Classic Logit" = classic_model, "LASSO" = lasso_model, "Elastic Net" = elastic_model)
+
+# --- UI ---
+ui <- fluidPage(
+  theme = shinytheme("flatly"),
+  titlePanel("Recession Forecasting & Sensitivity Analysis Dashboard"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      h4("Economic Inputs"),
+      numericInput("year", "Prediction Target Year:", 2025),
+      tags$p(HTML("<small><i>Prediction Target Year is for display only. All other variables affect the model calculation.</i></small>")),
+      hr(),
+      sliderInput("yield_curve", "Yield Curve (10Y-2Y Spread):", min=-2, max=3, value=-0.5, step=0.1),
+      sliderInput("UNRATE", "Unemployment Rate (%):", min=2, max=12, value=4.0, step=0.1),
+      sliderInput("Fred_Fund_rate", "Fed Funds Rate (%):", min=0, max=10, value=5.0, step=0.25),
+      hr(),
+      actionButton("go_forecast", "Run Prediction", class = "btn-primary btn-lg"), 
+      hr(),
+      helpText("Winning Model Used:", span(best_method_name, style="color:red; font-weight:bold;"))
+    ),
+    
+    mainPanel(
+      tabsetPanel(
+        tabPanel("Live Forecast", 
+                 h3(textOutput("year_header")),
+                 # Using valueBox for prominent numeric display
+                 uiOutput("prob_display_valuebox")),
+        tabPanel("Sensitivity Analysis (Updates Live)", 
+                 p("Adjusting the sliders in the sidebar instantly shows how sensitive the model is to changes in each variable:"),
+                 plotOutput("sens_plots_combined", height = "600px")),
+        tabPanel("Model Comparison", 
+                 h4("AUC Performance on Test Set"),
+                 tableOutput("auc_table"),
+                 hr(),
+                 h4("Variable Importance in Selected Model"),
+                 plotOutput("importance_plot"))
+      )
+    )
+  )
+)
+
+# --- SERVER ---
+server <- function(input, output, session) {
+  
+  # Helper function to calculate probability
+  calc_prob_func <- function(unrate, yield_val, fedrate) {
+    new_obs <- data.frame(
+      lag1_CPI = mean(train_df$lag1_CPI, na.rm=T), diff_CPI = mean(train_df$diff_CPI, na.rm=T), Fred_Fund_rate = fedrate,
+      lag1_Fed_Rate = mean(train_df$lag1_Fed_Rate, na.rm=T), diff_Fed_Rate = mean(train_df$diff_Fed_Rate, na.rm=T), 
+      UNRATE = unrate, lag1_UN = mean(train_df$lag1_UN, na.rm=T), diff_UN = mean(train_df$diff_UN, na.rm=T),
+      log_UN = log(unrate), yield_curve = yield_val, lag1_yield = mean(train_df$lag1_yield, na.rm=T), diff_yield = mean(train_df$diff_yield, na.rm=T)
+    )
+    if (best_method_name == "Classic Logit") {
+      p <- predict(best_model_obj, newdata=new_obs, type="response")
+    } else {
+      p <- predict(best_model_obj, newx=as.matrix(new_obs[,predictor_cols]), type="response")
+    }
+    return(as.numeric(p))
+  }
+  
+  # Reactive value for the forecast tab (TRIGGERED BY BUTTON CLICK ONLY)
+  prob_val_forecast_event <- eventReactive(input$go_forecast, {
+    # Explicitly pull all relevant input values when the button is pressed
+    calc_prob_func(input$UNRATE, input$yield_curve, input$Fred_Fund_rate)
+  }, ignoreInit = TRUE) # Prevents running on initial load
+  
+  # Outputs for Live Forecast Tab
+  output$year_header <- renderText({ 
+    req(prob_val_forecast_event()) # Wait for button click
+    paste("Forecast for", input$year) 
+  })
+  
+  output$prob_display_valuebox <- renderUI({
+    req(prob_val_forecast_event()) # Wait for button click
+    p_percent <- round(prob_val_forecast_event() * 100, 1)
+    if (p_percent > 50) {
+      shinydashboard::valueBox(value = paste0(p_percent, "%"), 
+                               subtitle = "High Recession Risk - Action Needed", 
+                               icon = icon("arrow-up"), color = "red")
+    } else {
+      shinydashboard::valueBox(value = paste0(p_percent, "%"), 
+                               subtitle = "Low Recession Risk - Stable Outlook", 
+                               icon = icon("arrow-down"), color = "green")
+    }
+  })
+  
+  # Combined Sensitivity Plots
+  output$sens_plots_combined <- renderPlot({
+    par(mfrow=c(3, 1), mar=c(4, 4, 2, 1) + 0.1) 
+    
+    un_range <- seq(3, 10, length.out=50)
+    probs_un <- sapply(un_range, function(u) calc_prob_func(u, input$yield_curve, input$Fred_Fund_rate))
+    plot(un_range, probs_un, type="l", col="blue", main="Sensitivity: Probability vs Unemployment Rate", xlab="Unemployment Rate (%)", ylab="Recession Prob")
+    abline(v=input$UNRATE, lty=2, col="red")
+    
+    y_range <- seq(-1.5, 2.5, length.out=50)
+    probs_y <- sapply(y_range, function(y) calc_prob_func(input$UNRATE, y, input$Fred_Fund_rate))
+    plot(y_range, probs_y, type="l", col="darkgreen", main="Sensitivity: Probability vs Yield Curve Spread", xlab="Yield Curve Spread", ylab="Recession Prob")
+    abline(v=input$yield_curve, lty=2, col="red")
+    
+    ffr_range <- seq(1, 8, length.out=50)
+    probs_f <- sapply(ffr_range, function(f) calc_prob_func(input$UNRATE, input$yield_curve, f))
+    plot(ffr_range, probs_f, type="l", col="purple", main="Sensitivity: Probability vs Fed Funds Rate", xlab="Fed Funds Rate (%)", ylab="Recession Prob")
+    abline(v=input$Fred_Fund_rate, lty=2, col="red")
+  })
+  
+  # Model Comparison Tab Outputs (Enhanced Label Sizes)
+  output$auc_table <- renderTable({ results })
+  
+  output$importance_plot <- renderPlot({
+    imp <- if(best_method_name=="Classic Logit") abs(coef(best_model_obj)[-1]) else abs(as.matrix(coef(best_model_obj))[-1,1])
+    df <- data.frame(Var=names(imp), val=imp)
+    
+    # Using ggplot with increased font sizes for axes/labels
+    ggplot(df, aes(x=reorder(Var, val), y=val)) + 
+      geom_col(fill="steelblue") + coord_flip() + 
+      labs(x="", y="Absolute Weight/Importance", title="Model Feature Weights") + 
+      theme_minimal() +
+      theme(axis.text.y = element_text(size = 12),
+            axis.text.x = element_text(size = 10),
+            plot.title = element_text(size = 14, face = "bold"))
+  })
+}
+
+shinyApp(ui, server)
